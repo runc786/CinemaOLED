@@ -1,0 +1,9 @@
+﻿CinemaOLED Player — Third-Party Open-Source Licenses & Attributions
+Developed by Arun Charak (https://github.com/runc786)
+Licensed under the GNU General Public License v3.0 (GPL-3.0).
+
+1. libmpv / mpv (Windows build via shinchiro/mpv-winbuild-cmake) - GPL-2.0+ (includes FFmpeg and libplacebo)
+2. PySide6 (Qt for Python, The Qt Company Ltd.) - LGPL-3.0
+3. python-mpv (Jasper van Riet and contributors) - GPL-2.0+ / LGPL-2.1+
+4. AMD FidelityFX Super Resolution v1.1 for mpv (FSR.glsl, AMD / agyild) - MIT License
+5. FSRCNNX Neural Network Shader (FSRCNNX_x2_8-0-4-1.glsl, igv) - MIT License
