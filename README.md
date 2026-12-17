@@ -18,6 +18,7 @@
 * **Floating Zero-Reflow HUD & Player Engine Drawer:** Controls and settings float over the video without shifting or resizing the frame.
 * **VLC-Style Aspect Ratio (`A`) & Black-Bar Crop (`C`):** Instant keyboard and menu presets (`16:9`, `21:9`, `2.35:1`, `2.39:1`, `4:3`, `1:1`).
 * **One-Click Audio Modes:** Switch between **Soundbar Bitstream** and **Earbuds / Stereo Downmix**.
+* **Stremio & External Streaming Support:** Works directly as an external player for **Stremio Desktop** (via M3U playlist or direct stream URL from clipboard)—see the setup guide below.
 
 ---
 
@@ -65,3 +66,4 @@
 ## Credits & Third-Party Licenses
 
 Developed by **Arun Charak** ([github.com/runc786](https://github.com/runc786)). See [`THIRD_PARTY_LICENSES.txt`](THIRD_PARTY_LICENSES.txt) for attributions and license texts.
+
