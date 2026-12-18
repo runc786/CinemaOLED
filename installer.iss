@@ -1,6 +1,6 @@
 [Setup]
 AppName=CinemaOLED Player
-AppVersion=1.1.1
+AppVersion=1.1.2
 AppPublisher=Arun Charak
 DefaultDirName={autopf}\CinemaOLED
 DefaultGroupName=CinemaOLED Player

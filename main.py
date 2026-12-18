@@ -72,6 +72,7 @@ DEFAULT_SETTINGS = {
     "gpu_api": "d3d11",
     "hwdec": "auto-copy",
     "upscaler": "lanczos",
+    "smart_buffer": True,
     "hdr_output_mode": "auto",
     "target_peak": 1050,
     "tone_mapping": "st2094-40",
@@ -246,7 +247,7 @@ class CinemaOLEDPlayer(QMainWindow):
         d_lay = QVBoxLayout(drawer_content)
         d_lay.setSpacing(10)
 
-        # 1. GPU, Decoder & AI Upscaler
+        # 1. GPU, Decoder, AI Upscaler & Smart Buffer
         lbl_gpu = QLabel("PLAYER ENGINE, GPU & AI UPSCALER")
         lbl_gpu.setObjectName("sectionTitle")
         d_lay.addWidget(lbl_gpu)
@@ -276,6 +277,14 @@ class CinemaOLEDPlayer(QMainWindow):
         self.upscaler_combo.setCurrentIndex(up_map.get(self.settings["upscaler"], 0))
         self.upscaler_combo.currentIndexChanged.connect(self._on_upscaler_changed)
         d_lay.addWidget(self.upscaler_combo)
+
+        self.smart_buffer_check = QCheckBox("Smart Buffer (2–3 Min Sequential Read-Ahead)")
+        self.smart_buffer_check.setToolTip(
+            "Buffers only the next ~2.6 minutes ahead of playback position to prevent stuttering without downloading the whole movie."
+        )
+        self.smart_buffer_check.setChecked(self.settings["smart_buffer"])
+        self.smart_buffer_check.toggled.connect(self._on_smart_buffer_toggled)
+        d_lay.addWidget(self.smart_buffer_check)
 
         # 2. HDR10+ & Dolby Vision
         lbl_hdr = QLabel("HDR10+ & DOLBY VISION TONE MAPPING")
@@ -693,6 +702,7 @@ class CinemaOLEDPlayer(QMainWindow):
         spdif_codecs = "ac3,eac3,dts,dts-hd,truehd" if self.settings["audio_mode"] == "soundbar" else ""
         exclusive = "yes" if self.settings["audio_mode"] == "soundbar" else "no"
         initial_hint = "yes" if self.settings["hdr_output_mode"] == "hdr" else "no"
+        smart_buf = bool(self.settings.get("smart_buffer", True))
 
         kwargs = dict(
             wid=wid,
@@ -732,7 +742,14 @@ class CinemaOLEDPlayer(QMainWindow):
             screenshot_directory=str(SCREENSHOT_DIR),
             screenshot_format="png",
             cache="yes",
-            demuxer_max_bytes="150MiB",
+            cache_pause="yes",
+            cache_pause_initial="yes",
+            cache_pause_wait=3,
+            cache_secs=160 if smart_buf else 20,
+            demuxer_readahead_secs=160 if smart_buf else 20,
+            demuxer_max_bytes="250MiB" if smart_buf else "40MiB",
+            demuxer_max_back_bytes="30MiB",
+            stream_lavf_o="reconnect=1,reconnect_streamed=1,reconnect_delay_max=5",
             network_timeout=30,
             keep_open="yes",
         )
@@ -798,7 +815,6 @@ class CinemaOLEDPlayer(QMainWindow):
         peak = self.settings["target_peak"]
         tm = self.settings["tone_mapping"].upper()
 
-        # Check Dolby Vision profile metadata from active video track
         dv_profile = None
         try:
             for t in (self.player.track_list or []):
@@ -813,10 +829,9 @@ class CinemaOLEDPlayer(QMainWindow):
             return (
                 "DOLBY VISION PLAYING",
                 f"{prof_str}{tm} Dynamic Tone Mapping · {peak} nits",
-                "#F5B041",  # Gold
+                "#F5B041",
             )
 
-        # Check HDR10+ dynamic metadata (SMPTE ST 2094-40)
         has_hdr10plus = False
         try:
             vout = self.player.video_out_params or {}
@@ -829,27 +844,27 @@ class CinemaOLEDPlayer(QMainWindow):
             return (
                 "HDR10+ PLAYING",
                 f"Dynamic Tone Mapping ({tm}) · {peak} nits",
-                "#38BDF8",  # Electric Cyan
+                "#38BDF8",
             )
 
         if gamma == "pq":
             return (
                 "HDR10 PLAYING",
                 f"BT.2020 PQ · Target Peak {peak} nits",
-                "#58A6FF",  # Bright HDR Blue
+                "#58A6FF",
             )
 
         if gamma == "hlg":
             return (
                 "HLG HDR PLAYING",
                 f"Hybrid Log-Gamma · BT.2020 · {peak} nits",
-                "#2DD4BF",  # Teal
+                "#2DD4BF",
             )
 
         return (
             "SDR · BT.709 PLAYING",
             "Standard Dynamic Range · Accurate Gamma",
-            "#94A3B8",  # Clean Slate
+            "#94A3B8",
         )
 
     def _sync_hdr_colorspace(self, vparams):
@@ -879,7 +894,6 @@ class CinemaOLEDPlayer(QMainWindow):
         except Exception:
             pass
 
-        # Show the 3-second TV-style format banner once when playback starts for a file
         if not self.banner_shown_for_current and vparams.get("w"):
             self.banner_shown_for_current = True
             title, subtitle, accent = self._detect_video_format_badge(vparams)
@@ -1048,11 +1062,12 @@ class CinemaOLEDPlayer(QMainWindow):
             hw = self.player.hwdec_current or "none"
             up_mode = self.settings["upscaler"].upper()
             out_state = "HDR" if self.player["target-colorspace-hint"] == "yes" else "SDR"
+            buf_state = "2.6m" if self.settings.get("smart_buffer", True) else "20s"
 
             self.player["osd-msg1"] = (
                 f"CinemaOLED Player Engine | {w}x{h} @ {fps:.2f} fps | Dropped: {dropped}\n"
                 f"Color: {cm} / {prim} / {gamma} | Mastering Peak: {max_luma} nits | Output: {out_state}\n"
-                f"Tone Map: {self.settings['tone_mapping']} -> {self.settings['target_peak']} nits | Upscaler: {up_mode}\n"
+                f"Tone Map: {self.settings['tone_mapping']} -> {self.settings['target_peak']} nits | Upscaler: {up_mode} | Buf: {buf_state}\n"
                 f"Video: {v_codec} [HW: {hw}] | Audio: {a_codec} ({self.settings['audio_mode'].upper()})"
             )
         except Exception:
@@ -1274,6 +1289,20 @@ class CinemaOLEDPlayer(QMainWindow):
         save_json(SETTINGS_FILE, self.settings)
         self.player["hwdec"] = mode
         self.player.show_text(f"Decoder: {mode}", 1500)
+
+    def _on_smart_buffer_toggled(self, enabled):
+        self.settings["smart_buffer"] = enabled
+        save_json(SETTINGS_FILE, self.settings)
+        if enabled:
+            self.player["cache-secs"] = 160
+            self.player["demuxer-readahead-secs"] = 160
+            self.player["demuxer-max-bytes"] = "250MiB"
+            self.player.show_text("Smart Buffer: ON (Next 2–3 min ahead)", 1800)
+        else:
+            self.player["cache-secs"] = 20
+            self.player["demuxer-readahead-secs"] = 20
+            self.player["demuxer-max-bytes"] = "40MiB"
+            self.player.show_text("Smart Buffer: OFF (Data Saver ~20s ahead)", 1800)
 
     def _on_tm_toggled(self, enabled):
         tm = "st2094-40" if enabled else "clip"
