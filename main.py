@@ -1,6 +1,7 @@
 import os
 import sys
 import json
+import ctypes
 import hashlib
 from pathlib import Path
 
@@ -67,12 +68,20 @@ HDR_OUTPUT_MODES = [
     ("Force HDR Passthrough", "hdr"),
 ]
 
+BUFFER_MODES = [
+    ("Off (Data Saver ~20s)", "off", 20, "40MiB"),
+    ("2.5 Min (Balanced)", "2.5m", 160, "250MiB"),
+    ("5 Min (500 MB Cap)", "5m", 300, "500MiB"),
+    ("10 Min (1 GB Cap)", "10m", 600, "1024MiB"),
+    ("15 Min (1.5 GB Cap)", "15m", 900, "1536MiB"),
+]
+
 DEFAULT_SETTINGS = {
     "gpu_adapter": "Auto",
     "gpu_api": "d3d11",
     "hwdec": "auto-copy",
     "upscaler": "lanczos",
-    "smart_buffer": True,
+    "smart_buffer": "2.5m",
     "hdr_output_mode": "auto",
     "target_peak": 1050,
     "tone_mapping": "st2094-40",
@@ -83,6 +92,37 @@ DEFAULT_SETTINGS = {
     "sub_size": 40,
     "volume": 100,
 }
+
+
+def get_total_ram_gb():
+    try:
+        class MEMORYSTATUSEX(ctypes.Structure):
+            _fields_ = [
+                ("dwLength", ctypes.c_ulong),
+                ("dwMemoryLoad", ctypes.c_ulong),
+                ("ullTotalPhys", ctypes.c_ulonglong),
+                ("ullAvailPhys", ctypes.c_ulonglong),
+                ("ullTotalPageFile", ctypes.c_ulonglong),
+                ("ullAvailPageFile", ctypes.c_ulonglong),
+                ("ullTotalVirtual", ctypes.c_ulonglong),
+                ("ullAvailVirtual", ctypes.c_ulonglong),
+                ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+            ]
+        stat = MEMORYSTATUSEX()
+        stat.dwLength = ctypes.sizeof(MEMORYSTATUSEX)
+        ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat))
+        return max(1, round(stat.ullTotalPhys / (1024 ** 3)))
+    except Exception:
+        return 8
+
+
+def normalize_buffer_key(val):
+    if val is True:
+        return "2.5m"
+    if val is False:
+        return "off"
+    valid = {b[1] for b in BUFFER_MODES}
+    return val if val in valid else "2.5m"
 
 
 def load_json(path, fallback):
@@ -121,8 +161,10 @@ class CinemaOLEDPlayer(QMainWindow):
         self.setAcceptDrops(True)
 
         self.settings = load_json(SETTINGS_FILE, DEFAULT_SETTINGS)
+        self.settings["smart_buffer"] = normalize_buffer_key(self.settings.get("smart_buffer", "2.5m"))
         self.resume_db = load_json(RESUME_FILE, {})
         self.gpus, self.win_hdr_nits = enumerate_gpus_and_hdr()
+        self.total_ram_gb = get_total_ram_gb()
         self.current_media_key = None
         self.current_media_path = ""
         self.current_is_hdr = False
@@ -144,6 +186,14 @@ class CinemaOLEDPlayer(QMainWindow):
         self.banner_timer.setSingleShot(True)
         self.banner_timer.setInterval(3000)
         self.banner_timer.timeout.connect(self._hide_format_banner)
+
+        # Automatic Stall-Recovery Watchdog for Stremio / HTTP streams
+        self.stall_seconds = 0
+        self.last_cache_pct = -1
+        self.watchdog_timer = QTimer(self)
+        self.watchdog_timer.setInterval(1000)
+        self.watchdog_timer.timeout.connect(self._check_stream_stall)
+        self.watchdog_timer.start()
 
         if initial_media:
             QTimer.singleShot(150, lambda: self.open_media(initial_media))
@@ -278,13 +328,22 @@ class CinemaOLEDPlayer(QMainWindow):
         self.upscaler_combo.currentIndexChanged.connect(self._on_upscaler_changed)
         d_lay.addWidget(self.upscaler_combo)
 
-        self.smart_buffer_check = QCheckBox("Smart Buffer (2–3 Min Sequential Read-Ahead)")
-        self.smart_buffer_check.setToolTip(
-            "Buffers only the next ~2.6 minutes ahead of playback position to prevent stuttering without downloading the whole movie."
+        d_lay.addWidget(QLabel(f"Smart Buffer (Detected RAM: {self.total_ram_gb} GB):"))
+        self.buffer_combo = QComboBox()
+        for label, _, _, _ in BUFFER_MODES:
+            self.buffer_combo.addItem(label)
+        buf_map = {key: i for i, (_, key, _, _) in enumerate(BUFFER_MODES)}
+        self.buffer_combo.setCurrentIndex(buf_map.get(self.settings["smart_buffer"], 1))
+        self.buffer_combo.currentIndexChanged.connect(self._on_buffer_mode_changed)
+        d_lay.addWidget(self.buffer_combo)
+
+        buf_note = QLabel(
+            "RAM Guide: 4 GB → Off (20s) | 8 GB → 2.5 Min | 16 GB → 5–10 Min | 32 GB+ → 15 Min\n"
+            "Buffer is stored in system RAM sequentially ahead of playback. Too high a cap on low-RAM PCs can cause stuttering."
         )
-        self.smart_buffer_check.setChecked(self.settings["smart_buffer"])
-        self.smart_buffer_check.toggled.connect(self._on_smart_buffer_toggled)
-        d_lay.addWidget(self.smart_buffer_check)
+        buf_note.setWordWrap(True)
+        buf_note.setStyleSheet("color: #8B949E; font-size: 10px;")
+        d_lay.addWidget(buf_note)
 
         # 2. HDR10+ & Dolby Vision
         lbl_hdr = QLabel("HDR10+ & DOLBY VISION TONE MAPPING")
@@ -621,7 +680,6 @@ class CinemaOLEDPlayer(QMainWindow):
         w = self.video_surface.width()
         h = self.video_surface.height()
 
-        # Top-right 3-second Format Banner
         self.format_banner.adjustSize()
         bw = max(self.format_banner.width(), 270)
         bh = max(self.format_banner.height(), 56)
@@ -632,7 +690,6 @@ class CinemaOLEDPlayer(QMainWindow):
             bh
         )
 
-        # Bottom HUD Bar
         margin_x = 18
         hud_w = max(w - (margin_x * 2), 400)
         hud_h = 94 if self.buffer_strip.isVisible() else 76
@@ -643,7 +700,6 @@ class CinemaOLEDPlayer(QMainWindow):
             hud_h
         )
 
-        # Right-Side Player Engine Drawer
         drawer_w = 365
         drawer_h = max(h - hud_h - 36, 260)
         self.drawer.setGeometry(
@@ -702,7 +758,10 @@ class CinemaOLEDPlayer(QMainWindow):
         spdif_codecs = "ac3,eac3,dts,dts-hd,truehd" if self.settings["audio_mode"] == "soundbar" else ""
         exclusive = "yes" if self.settings["audio_mode"] == "soundbar" else "no"
         initial_hint = "yes" if self.settings["hdr_output_mode"] == "hdr" else "no"
-        smart_buf = bool(self.settings.get("smart_buffer", True))
+
+        buf_key = normalize_buffer_key(self.settings.get("smart_buffer", "2.5m"))
+        buf_cfg = next((b for b in BUFFER_MODES if b[1] == buf_key), BUFFER_MODES[1])
+        buf_secs, buf_bytes = buf_cfg[2], buf_cfg[3]
 
         kwargs = dict(
             wid=wid,
@@ -744,13 +803,13 @@ class CinemaOLEDPlayer(QMainWindow):
             cache="yes",
             cache_pause="yes",
             cache_pause_initial="yes",
-            cache_pause_wait=3,
-            cache_secs=160 if smart_buf else 20,
-            demuxer_readahead_secs=160 if smart_buf else 20,
-            demuxer_max_bytes="250MiB" if smart_buf else "40MiB",
+            cache_pause_wait=5,
+            cache_secs=buf_secs,
+            demuxer_readahead_secs=buf_secs,
+            demuxer_max_bytes=buf_bytes,
             demuxer_max_back_bytes="30MiB",
-            stream_lavf_o="reconnect=1,reconnect_streamed=1,reconnect_delay_max=5",
-            network_timeout=30,
+            stream_lavf_o="reconnect=1,reconnect_streamed=1,reconnect_at_eof=1,reconnect_delay_max=3",
+            network_timeout=15,
             keep_open="yes",
         )
         if self.settings["gpu_adapter"] != "Auto":
@@ -1062,7 +1121,7 @@ class CinemaOLEDPlayer(QMainWindow):
             hw = self.player.hwdec_current or "none"
             up_mode = self.settings["upscaler"].upper()
             out_state = "HDR" if self.player["target-colorspace-hint"] == "yes" else "SDR"
-            buf_state = "2.6m" if self.settings.get("smart_buffer", True) else "20s"
+            buf_state = str(self.settings.get("smart_buffer", "2.5m")).upper()
 
             self.player["osd-msg1"] = (
                 f"CinemaOLED Player Engine | {w}x{h} @ {fps:.2f} fps | Dropped: {dropped}\n"
@@ -1231,6 +1290,8 @@ class CinemaOLEDPlayer(QMainWindow):
         self.current_media_path = source
         self.current_media_key = hashlib.sha256(source.encode("utf-8")).hexdigest()[:16]
         self.banner_shown_for_current = False
+        self.stall_seconds = 0
+        self.last_cache_pct = -1
         self.buffer_label.setText(f"Buffering: {Path(source).name or source}")
         self.buffer_bar.setValue(0)
         self.buffer_strip.setVisible(True)
@@ -1290,19 +1351,24 @@ class CinemaOLEDPlayer(QMainWindow):
         self.player["hwdec"] = mode
         self.player.show_text(f"Decoder: {mode}", 1500)
 
-    def _on_smart_buffer_toggled(self, enabled):
-        self.settings["smart_buffer"] = enabled
+    def _on_buffer_mode_changed(self, idx):
+        label, key, secs, max_bytes = BUFFER_MODES[idx]
+        self.settings["smart_buffer"] = key
         save_json(SETTINGS_FILE, self.settings)
-        if enabled:
-            self.player["cache-secs"] = 160
-            self.player["demuxer-readahead-secs"] = 160
-            self.player["demuxer-max-bytes"] = "250MiB"
-            self.player.show_text("Smart Buffer: ON (Next 2–3 min ahead)", 1800)
+        self.player["cache-secs"] = secs
+        self.player["demuxer-readahead-secs"] = secs
+        self.player["demuxer-max-bytes"] = max_bytes
+
+        if self.total_ram_gb <= 6 and key not in ("off", "2.5m"):
+            self.player.show_text(
+                f"Low RAM ({self.total_ram_gb} GB): 'Off' or '2.5 Min' recommended — Set to {label}", 2800
+            )
+        elif self.total_ram_gb <= 10 and key in ("10m", "15m"):
+            self.player.show_text(
+                f"Detected {self.total_ram_gb} GB RAM: '2.5 Min' or '5 Min' recommended — Set to {label}", 2800
+            )
         else:
-            self.player["cache-secs"] = 20
-            self.player["demuxer-readahead-secs"] = 20
-            self.player["demuxer-max-bytes"] = "40MiB"
-            self.player.show_text("Smart Buffer: OFF (Data Saver ~20s ahead)", 1800)
+            self.player.show_text(f"Smart Buffer: {label}", 1800)
 
     def _on_tm_toggled(self, enabled):
         tm = "st2094-40" if enabled else "clip"
@@ -1499,6 +1565,33 @@ class CinemaOLEDPlayer(QMainWindow):
             self.buffer_strip.setVisible(False)
         if was_visible != self.buffer_strip.isVisible():
             self._reposition_overlays()
+
+    def _check_stream_stall(self):
+        try:
+            is_paused_for_cache = bool(self.player.paused_for_cache)
+            user_paused = bool(self.player.pause)
+            if not is_paused_for_cache or user_paused:
+                self.stall_seconds = 0
+                self.last_cache_pct = -1
+                return
+
+            pct = int(self.player.cache_buffering_state or 0)
+            if pct == self.last_cache_pct:
+                self.stall_seconds += 1
+            else:
+                self.last_cache_pct = pct
+                self.stall_seconds = 0
+
+            if self.stall_seconds >= 8:
+                self.stall_seconds = 0
+                pos = float(self.player.time_pos or 0.0)
+                self.player.show_text("Stream stalled — reconnecting automatically...", 2500)
+                if self.current_media_path and pos > 1.0:
+                    self.player.command("seek", pos, "absolute+exact")
+                elif self.current_media_path:
+                    self.player.command("loadfile", self.current_media_path, "replace")
+        except Exception:
+            pass
 
     def _on_seek_released(self):
         self.is_seeking = False
